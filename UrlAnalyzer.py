@@ -3,6 +3,7 @@ URL Security Analyzer
 Công cụ phân tích và đánh giá mức độ rủi ro của URL
 """
 
+from email.mime import text
 import re
 import math
 import socket
@@ -10,6 +11,7 @@ import ipaddress
 import requests
 import tldextract
 import whois
+import Levenshtein
 
 from urllib.parse import urlparse
 from datetime import datetime
@@ -72,22 +74,31 @@ class URLAnalyzer:
                 self.report["features"]["domain_age_days"] = age_days
                 if age_days < 30:
                     self._add_score(25)
-                elif age_days < 180:
+                elif age_days < 240:
                     self._add_score(10)
             else:
                 self._add_score(10)   # Ẩn WHOIS
                 self.report["features"]["domain_age_days"] = "Ẩn"
         except Exception:
             self.report["features"]["domain_age_days"] = "Không tra được"
+            self._add_score(5)  # Không tra được WHOIS
 
     # ── Kiểm tra 3: TLD đáng ngờ ──────────────
     def check_suspicious_tld(self):
         """Một số TLD miễn phí bị lạm dụng làm phishing."""
-        suffix = self._extracted.suffix.lower().lstrip(".")
-        is_bad = suffix in BAD_TLDS
+        suffix = self._extracted.suffix.lower()
+        parts = suffix.split(".")
+        real_tld = parts[-1]
+
+        is_bad = real_tld in BAD_TLDS
         self.report["features"]["bad_tld"] = is_bad
+
         if is_bad:
             self._add_score(5)
+
+        if ( is_bad and suffix.count(".") >= 1 
+            and self._extracted.domain.lower() in MAJOR_BRANDS):
+            self._add_score(20)  # TLD phụ (vd: .co.uk) có thể là dấu hiệu lừa đảo
 
     # ── Kiểm tra 4: Ký tự @ ───────────────────
     def check_at_symbol(self):
@@ -156,7 +167,10 @@ class URLAnalyzer:
         entropy = -sum((c / n) * math.log2(c / n) for c in freq.values())
         self.report["features"]["domain_entropy"] = round(entropy, 2)
         if entropy > 3.8:
+            self._add_score(5)
+        elif entropy > 4.0:
             self._add_score(10)
+
 
     # ── Kiểm tra 11: DNS resolution ───────────
     def check_dns_resolution(self):
@@ -204,17 +218,137 @@ class URLAnalyzer:
 
     # ── Kiểm tra 15: Giả mạo thương hiệu ─────
     def check_brand_impersonation(self):
-        """'paypa1.com', 'g00gle-support.com' — domain chứa tên thương hiệu nhưng không phải thật."""
-        domain_lower = self._domain.lower()
+        """Phát hiện giả mạo thương hiệu qua Domain (Typo) và Path (GitHub Pages, Vercel...)."""
         real_domain = self._extracted.domain.lower()
+        tokens = re.split(r"[-_.]", real_domain)
+        tokens.append(real_domain) 
+        # Thêm domain chính vào danh sách token
+        path = self._parsed.path.lower()
+        
+        # 0. Whitelist: Nếu domain chính chủ là thương hiệu -> Bỏ qua
+        if real_domain in MAJOR_BRANDS:
+            self.report["features"]["brand_impersonation"] = None
+            return
+
         impersonated = None
-        for brand in MAJOR_BRANDS:
-            # Thương hiệu xuất hiện trong domain nhưng KHÔNG phải domain chính xác
-            if brand in domain_lower and brand != real_domain:
-                impersonated = brand
-                self._add_score(25)
+        reason = ""
+        
+         # 1. Kiểm tra Typo-squatting trên Domain (Dùng Levenshtein)
+        for candidate in tokens:
+            candidate = candidate.replace("-", "").replace("_", "")
+
+            for brand in MAJOR_BRANDS:
+                if len(brand) < 4: continue
+                distance = Levenshtein.distance(candidate, brand)
+
+             # 1. Sai 1 ký tự (paypa1) hoặc sai 2 ký tự với brand dài (g00gle)
+                if distance == 1:
+                    impersonated = brand
+                    reason = "Typo-squatting (Sai 1 ký tự)"
+                    break
+
+                if distance == 2 and len(brand) >= 6:
+                 impersonated = brand
+                 reason = "Typo-squatting sai 2 ký tự"
+                 break
+                
+             # 2. thiếu 1 ký tự (paypa -> paypal)
+                for i in range(len(brand)):
+                    missing = brand[:i] + brand[i+1:]
+
+                    if candidate == missing:
+                        impersonated = brand
+                        reason = "Thiếu 1 ký tự"
+                        break
+                if impersonated:
+                 break
+
+             # 3. Thừa 1 ký tự (paypall -> paypal)
+                if len(candidate) == len(brand) + 1:
+
+                    for i in range(len(candidate)):
+                     extra = candidate[:i] + candidate[i+1:]
+
+                     if extra == brand:
+                         impersonated = brand
+                         reason = "Thừa 1 ký tự"
+                         break
+                    if impersonated:
+                        break
+
+             # 4. Brand ghép với từ khác (paypalsecure -> paypal)
+                if candidate.startswith(brand) and candidate != brand:
+                    impersonated = brand
+                    reason = "ghép thêm sau thương hiệu"
+                    break
+                if candidate.endswith(brand) and candidate != brand:
+                    impersonated = brand
+                    reason = "ghép thêm trước thương hiệu"
+                    break
+
+                if brand in candidate and candidate != brand:
+                    if len(candidate) >= len(brand) + 2:
+                        impersonated = brand
+                        reason = "tên thương hiệu bị chèn thêm"
+                        break
+                    break
+             # 5. Tương đồng cao (Levenshtein ratio > 0.8)
+                ratio = Levenshtein.ratio(candidate, brand)
+                if ratio > 0.8 and candidate != brand:
+                    impersonated = brand
+                    reason = f"tương đồng {ratio:.2f} với thương hiệu"
+                    break
+            if impersonated:
                 break
-        self.report["features"]["brand_impersonation"] = impersonated
+
+        if impersonated:
+            self.report["features"]["brand_impersonation"] = f"{impersonated} ({reason})"
+
+
+        # 2. Kiểm tra brand xuất hiện trong PATH (Rất quan trọng với GitHub Pages, Vercel...)
+        if not impersonated and path:
+            path_tokens = re.split(r"[-_/\.]", path)
+            for brand in MAJOR_BRANDS:
+                if len(brand) < 4: continue
+                # Kiểm tra brand nằm tách biệt trong path (vd: /amazon-clone -> tokens: ['', 'amazon', 'clone'])
+                if brand in path_tokens:
+                    impersonated = brand
+                    reason = f"Chứa trong đường dẫn {path}"
+                    break
+                # Kiểm tra brand dính liền trong path (vd: /login-amazon-secure)
+                elif len(brand) >= 4 and (f"-{brand}-" in path or f"/{brand}-" in path or path.endswith(f"-{brand}")):
+                    impersonated = brand
+                    reason = f"Dính liền trong đường dẫn {path}"
+                    break
+
+        # 3. Kiểm tra brand xuất hiện trong DOMAIN (Logic cũ: chèn từ khóa, dính liền)
+        if not impersonated:
+            tokens = re.split(r"[-_.]", real_domain)
+
+            for brand in MAJOR_BRANDS:
+                if len(brand) < 4: continue
+
+                if brand in tokens:
+                    impersonated = brand
+                    reason = "Chèn từ khóa vào domain"
+                    break
+                
+                if (real_domain.startswith(brand) 
+                                        or real_domain.endswith(brand)):
+                    impersonated = brand
+                    reason = "Dính liền vào domain"
+                    break
+
+                if brand in real_domain and real_domain != brand:
+                    impersonated = brand
+                    reason = "chứa thương hiệu trong domain"
+                    break
+
+        if impersonated:
+         self._add_score(20)
+         self.report["features"]["brand_impersonation"] = f"{impersonated} ({reason})"
+        else:
+         self.report["features"]["brand_impersonation"] = None
 
     # ── Kiểm tra 16: VirusTotal API ───────────
     def query_virustotal(self, api_key: str):
@@ -234,11 +368,11 @@ class URLAnalyzer:
                 self.report["features"]["vt_malicious"]  = malicious
                 self.report["features"]["vt_suspicious"] = suspicious
                 if malicious > 3:
-                    self._add_score(50)
+                    self._add_score(80)
                 elif malicious > 0:
-                    self._add_score(25)
+                    self._add_score(60)
                 elif suspicious > 0:
-                    self._add_score(10)
+                    self._add_score(20)
             elif resp.status_code == 404:
                 self.report["features"]["vt_malicious"] = "Chưa có dữ liệu"
             elif resp.status_code == 401:
@@ -247,6 +381,28 @@ class URLAnalyzer:
                 self.report["features"]["vt_malicious"] = f"HTTP {resp.status_code}"
         except requests.RequestException as e:
             self.report["features"]["vt_malicious"] = f"Lỗi kết nối: {e}"
+
+    # ── Kiểm tra 17: Nhiều thương hiệu xuất hiện ─────
+    def check_multiple_brands(self):
+     """Phát hiện URL chứa nhiều tên thương hiệu khác nhau."""
+     text = (
+        self._extracted.subdomain.lower() + "." +
+        self._extracted.domain.lower() +
+        self._parsed.path.lower()
+     )
+
+     brands_found = []
+     for brand in MAJOR_BRANDS:
+        if brand in text:
+            brands_found.append(brand)
+
+        brands_found = list(set(brands_found))
+
+        if len(brands_found) >= 2:
+            self._add_score(20)
+            self.report["features"]["multiple_brands"] = brands_found
+        else:
+            self.report["features"]["multiple_brands"] = None
 
     # ── Hàm chính ─────────────────────────────
     def analyze(self, vt_api_key: str = None) -> dict:
@@ -268,6 +424,7 @@ class URLAnalyzer:
             ("Phát hiện URL shortener",    self.check_url_shortener),
             ("Kiểm tra ký tự mã hóa",      self.check_special_chars),
             ("Phát hiện giả mạo thương hiệu", self.check_brand_impersonation),
+            ("Phát hiện nhiều thương hiệu", self.check_multiple_brands),
         ]
 
         total = len(checks) + (1 if vt_api_key else 0)
@@ -278,6 +435,31 @@ class URLAnalyzer:
         if vt_api_key:
             print(f"  [{total:02d}/{total}] Truy vấn VirusTotal...   ", end="\r")
             self.query_virustotal(vt_api_key)
+     # ===== CỘNG ĐIỂM THEO TỔ HỢP =====
+
+        f = self.report["features"]
+
+        # Brand + TLD xấu
+        if f.get("brand_impersonation") and f.get("bad_tld"):
+         self._add_score(15)
+
+        # Brand + nhiều subdomain
+        if f.get("brand_impersonation") and f.get("subdomain_count", 0) >= 3:
+            self._add_score(10)
+
+        # HTTP + keyword đáng ngờ
+        if (not f.get("uses_https")) and len(f.get("suspicious_keywords", [])) >= 2:
+         self._add_score(10)
+
+        # IP + URL dài
+        if f.get("is_ip") and f.get("url_length", 0) > 100:
+            self._add_score(10)
+
+        # URL shortener + keyword
+        if f.get("is_url_shortener") and len(f.get("suspicious_keywords", [])) >= 1:
+         self._add_score(10)
+  
+    # ================================    
 
         print(" " * 55, end="\r")   # Xóa dòng tiến trình
 
@@ -306,7 +488,7 @@ _FEATURE_META = {
     "suspicious_keywords":     ("Từ khóa đáng ngờ",               lambda v: bool(v)),
     "subdomain_count":         ("Số subdomain",                    lambda v: isinstance(v, int) and v >= 2),
     "hyphen_count":            ("Dấu gạch ngang trong domain",    lambda v: isinstance(v, int) and v >= 1),
-    "domain_entropy":          ("Entropy domain (> 3.8 = ngờ)",   lambda v: isinstance(v, float) and v > 3.8),
+    "domain_entropy":          ("Entropy domain (> 3.6 = đáng ngờ)",   lambda v: isinstance(v, float) and v > 3.8),
     "dns_resolved":            ("DNS phân giải được",             lambda v: v is False),
     "resolved_ip":             ("IP phân giải",                   lambda v: False),
     "unusual_port":            ("Port bất thường",                lambda v: v is not None),
@@ -314,6 +496,7 @@ _FEATURE_META = {
     "percent_encoded_chars":   ("Ký tự % encoded",                lambda v: isinstance(v, int) and v > 2),
     "double_slash_in_path":    ("Double-slash trong path",        lambda v: v is True),
     "brand_impersonation":     ("Giả mạo thương hiệu",            lambda v: bool(v)),
+    "multiple_brands":         ("Nhiều thương hiệu xuất hiện",     lambda v: bool(v)),
     "vt_malicious":            ("VirusTotal — Engine độc hại",    lambda v: isinstance(v, int) and v > 0),
     "vt_suspicious":           ("VirusTotal — Engine ngờ vực",   lambda v: isinstance(v, int) and v > 0),
 }
@@ -364,7 +547,7 @@ def print_report(report: dict):
         print(f"    {icon}  {label:<38} {display}")
 
     print("═" * W)
-    print()
+    print()    
 
 
 # ──────────────────────────────────────────────
